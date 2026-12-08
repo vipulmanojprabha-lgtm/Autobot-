@@ -14,7 +14,7 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
-logger = logging.getLogger("SpiderApexTrackerBot")
+logger = logging.getLogger("SpiderApexPanelBot")
 
 # ==================== CONFIG ====================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "YOUR_TELEGRAM_BOT_TOKEN").strip()
@@ -96,7 +96,7 @@ def save_state():
         logger.error(f"Failed to save state: {e}")
 
 
-# ==================== PREDICTION ENGINE (HIDDEN FROM USER) ====================
+# ==================== PREDICTION LOGIC (TOP-3 + LVL 2 REVERSE ONLY) ====================
 def flip_side(s: str) -> str:
     return "S" if s == "B" else "B"
 
@@ -150,7 +150,13 @@ def compute_prediction(mode: str):
         return {
             "is_skip": True,
             "final": "SKIP",
+            "raw_dominant": None,
+            "reversed": False,
             "level": lvl,
+            "saved_count": len(pool),
+            "top3": list(reversed(pool)),
+            "b_count": sum(1 for x in pool if x == "B"),
+            "s_count": sum(1 for x in pool if x == "S"),
         }
 
     top3 = list(reversed(pool[-3:]))
@@ -162,7 +168,13 @@ def compute_prediction(mode: str):
     return {
         "is_skip": False,
         "final": final,
+        "raw_dominant": raw_dominant,
+        "reversed": reverse_active,
         "level": lvl,
+        "saved_count": len(pool),
+        "top3": top3,
+        "b_count": b_count,
+        "s_count": s_count,
     }
 
 
@@ -172,15 +184,22 @@ def ensure_pending_prediction(mode: str):
     lvl = int(mstate["current_level"]) or 1
     pending = mstate.get("pending")
     if pending and pending.get("issue") == target and pending.get("level") == lvl:
-        return
+        return pending
     res = compute_prediction(mode)
     mstate["pending"] = {
         "issue": target,
         "pred": res["final"],
         "is_skip": res["is_skip"],
+        "raw_dominant": res["raw_dominant"],
+        "reversed": res["reversed"],
+        "saved_count": res["saved_count"],
+        "top3": res["top3"],
+        "b_count": res["b_count"],
+        "s_count": res["s_count"],
         "level": lvl,
     }
     save_state()
+    return mstate["pending"]
 
 
 def settle_prediction(mode: str, row: dict):
@@ -205,6 +224,8 @@ def settle_prediction(mode: str, row: dict):
         mstate["signal_pool"].append(base_sig)
         entry = {
             "issue": issue,
+            "pred": "SKIP",
+            "recorded_signal": base_sig,
             "actual": actual,
             "number": number,
             "status": "SKIP",
@@ -222,6 +243,8 @@ def settle_prediction(mode: str, row: dict):
     status = "WIN" if win else "LOSS"
     entry = {
         "issue": issue,
+        "pred": pending.get("pred"),
+        "recorded_signal": pending.get("pred"),
         "actual": actual,
         "number": number,
         "status": status,
@@ -328,8 +351,11 @@ async def fetch_with_fallback(session: aiohttp.ClientSession, mode: str):
     return None
 
 
+# ==================== PANEL-STYLE DASHBOARD (NO SCROLL BOX, FULL PAGE VIEW) ====================
 def build_dashboard_text(mode: str) -> str:
     mstate = STATE["modes"][mode]
+    pending = ensure_pending_prediction(mode)
+
     wins = mstate["wins"]
     losses = mstate["losses"]
     total = wins + losses
@@ -339,39 +365,66 @@ def build_dashboard_text(mode: str) -> str:
     mode_label = "1 MIN" if mode == "1min" else "30 SEC"
     notify_txt = "ON 🔔" if STATE.get("auto_notify", True) else "OFF 🔕"
 
+    pred_code = pending.get("pred", "SKIP")
+    if pred_code == "SKIP":
+        pred_display = "⏭️ <b>SKIP</b>"
+        rev_note = f"Warmup ({pending.get('saved_count', 0)}/3 saved) · Lvl 2 Reverse Only"
+    else:
+        pred_word = "BIG" if pred_code == "B" else "SMALL"
+        pred_icon = "🔵" if pred_code == "B" else "🔴"
+        pred_display = f"{pred_icon} <b>{pred_word}</b>"
+        rev_note = "🔄 Level 2 Reverse ON" if pending.get("reversed") else f"✅ Level {pending.get('level', 1)} Direct (No Reverse)"
+
+    top3_list = pending.get("top3") or []
+    top3_txt = " · ".join("BIG" if s == "B" else "SMALL" for s in top3_list) if top3_list else "Waiting..."
+    target_short = str(pending.get("issue", ""))[-5:] or "SYNC"
+
     lines = [
-        f"⚡ <b>SPIDER APEX · LIVE TRACKER ({mode_label})</b>",
+        f"⚡ <b>SPIDER APEX v12.1 · PANEL ({mode_label})</b>",
         "━━━━━━━━━━━━━━━━━━━━",
-        f"✅ <b>Wins:</b> <code>{wins}</code>   |   ❌ <b>Losses:</b> <code>{losses}</code>",
-        f"🎯 <b>Accuracy:</b> <code>{acc}</code>",
+        f"🆔 <b>Target Period:</b> <code>#{target_short}</code>",
+        f"🎯 <b>FINAL PREDICTION:</b> {pred_display}",
+        f"⚙️ <b>Logic:</b> <code>{rev_note}</code>",
+        f"📌 <b>Top 3 Pool:</b> <code>[{top3_txt}]</code>",
+        "━━━━━━━━━━━━━━━━━━━━",
         f"📊 <b>Current Level:</b> <code>Level {cur_lvl}</code>",
         f"🏔️ <b>Max Level Peak:</b> <code>Level {max_lvl}</code>",
+        f"✅ <b>Wins:</b> <code>{wins}</code>  |  ❌ <b>Losses:</b> <code>{losses}</code>  |  🎯 <b>Acc:</b> <code>{acc}</code>",
         f"🔔 <b>Live Alerts:</b> <code>{notify_txt}</code>",
         "━━━━━━━━━━━━━━━━━━━━",
-        "📜 <b>Recent Win/Loss History (Last 10):</b>",
+        "📜 <b>FULL HISTORY (Page Scroll View):</b>",
     ]
 
-    recent = list(reversed(mstate["history"][-10:]))
-    if not recent:
-        lines.append("<i>Abhi koi record nahi hai (background engine sync ho raha hai)...</i>")
+    full_hist = list(reversed(mstate["history"][-40:]))
+    total_hist = len(mstate["history"])
+    if not full_hist:
+        lines.append("<i>Abhi koi history nahi hai...</i>")
     else:
-        for idx, r in enumerate(recent, start=1):
-            short_period = str(r["issue"])[-5:]
+        for idx, r in enumerate(full_hist):
+            row_no = total_hist - idx
+            short_p = str(r["issue"])[-5:]
             st = r["status"]
             lvl = r.get("level", 1)
             actual_word = "BIG" if r["actual"] == "B" else "SMALL"
             num = r["number"]
-            if st == "WIN":
-                icon = "✅ WIN"
-            elif st == "LOSS":
-                icon = "❌ LOSS"
+
+            if r.get("pred") == "SKIP":
+                rec_s = "B" if r.get("recorded_signal") == "B" else "S"
+                sig_txt = f"SKIP({rec_s})"
             else:
-                icon = "⏭️ SKIP"
+                sig_txt = "BIG" if r.get("pred") == "B" else "SMALL"
+
+            if st == "WIN":
+                st_badge = "✅ WIN"
+            elif st == "LOSS":
+                st_badge = "❌ LOSS"
+            else:
+                st_badge = "⏭️ SKIP"
+
             lines.append(
-                f"{idx}. <code>#{short_period}</code> | {icon} | Actual: <b>{actual_word} ({num})</b> | <code>L{lvl}</code>"
+                f"<code>#{row_no}</code> | <code>{short_p}</code> | Sig:<b>{sig_txt}</b> | Act:<b>{actual_word}({num})</b> | {st_badge} | <code>L{lvl}</code>"
             )
 
-    lines.append("\n<i>🔒 Prediction hidden — background engine active.</i>")
     return "\n".join(lines)
 
 
@@ -386,7 +439,7 @@ def build_keyboard(mode: str) -> InlineKeyboardMarkup:
             InlineKeyboardButton(thirty_label, callback_data="mode_30sec"),
         ],
         [
-            InlineKeyboardButton("🔄 Refresh Status & History", callback_data="refresh"),
+            InlineKeyboardButton("🔄 Refresh Panel", callback_data="refresh"),
             InlineKeyboardButton(notify_label, callback_data="toggle_notify"),
         ],
         [
@@ -532,10 +585,11 @@ async def background_engine(app: Application):
                                 short_p = str(settled["issue"])[-5:]
                                 actual_word = "BIG" if settled["actual"] == "B" else "SMALL"
                                 res_badge = "✅ <b>WIN</b>" if settled["status"] == "WIN" else "❌ <b>LOSS</b>"
+                                pred_word = "BIG" if settled.get("pred") == "B" else "SMALL"
                                 alert_msg = (
                                     f"⚡ <b>ROUND SETTLED ({mode.upper()})</b>\n"
                                     f"🆔 Period: <code>#{short_p}</code>\n"
-                                    f"🎲 Actual: <b>{actual_word} ({settled['number']})</b>\n"
+                                    f"🎯 Pred: <b>{pred_word}</b> | Actual: <b>{actual_word} ({settled['number']})</b>\n"
                                     f"📌 Result: {res_badge} (Played at <code>L{settled['level']}</code>)\n"
                                     f"━━━━━━━━━━━━━━━━━━━━\n"
                                     f"📊 <b>Current Level:</b> <code>Level {mstate['current_level']}</code>\n"
@@ -561,7 +615,7 @@ async def start_health_server():
     app_web = web.Application()
 
     async def health(request):
-        return web.Response(text="OK - Spider Apex Background Tracker Running")
+        return web.Response(text="OK - Spider Apex Panel Bot Running")
 
     app_web.router.add_get("/", health)
     app_web.router.add_get("/health", health)
@@ -590,7 +644,7 @@ def run_bot():
     application.add_handler(CommandHandler("status", cmd_history))
     application.add_handler(CallbackQueryHandler(callback_handler))
 
-    logger.info("Starting Spider Apex Background Tracker Bot...")
+    logger.info("Starting Spider Apex Panel Bot...")
     try:
         application.run_polling(allowed_updates=Update.ALL_TYPES, stop_signals=None)
     finally:
