@@ -577,9 +577,12 @@ async def post_init(app: Application):
     asyncio.create_task(background_engine(app))
 
 
-def main():
+def run_bot():
     if not BOT_TOKEN or BOT_TOKEN == "YOUR_TELEGRAM_BOT_TOKEN":
         raise RuntimeError("Please set BOT_TOKEN environment variable before running!")
+
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
 
     application = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
     application.add_handler(CommandHandler("start", cmd_start))
@@ -588,8 +591,11 @@ def main():
     application.add_handler(CallbackQueryHandler(callback_handler))
 
     logger.info("Starting Spider Apex Background Tracker Bot...")
-    application.run_polling(allowed_updates=Update.ALL_TYPES)
+    try:
+        application.run_polling(allowed_updates=Update.ALL_TYPES, stop_signals=None)
+    finally:
+        loop.close()
 
 
 if __name__ == "__main__":
-    main()
+    run_bot()
